@@ -23,7 +23,8 @@ MAX_RESERVE = 60 * SOL
 EXIT_COOLDOWN_SLOTS = 150
 MAX_ENTRIES_PER_MINT = 2
 MAIN_POSITION_CAP = 4
-MAX_EXPOSURE = 6 * SOL
+MAX_EXPOSURE = 1 * SOL
+MAIN_DRAWDOWN_BRAKE = 0.20
 MIN_NET_FLOW_SOL = 1.0
 MIN_BUY_TRADES = 3
 MIN_DISTINCT_BUYERS = 5
@@ -33,16 +34,17 @@ MIN_HIGH_RATIO = 0.95
 MAX_BUYER_SHARE = 0.60
 FIRST_BUY = 50_000_000
 MIN_BUY = 10_000_000
-PYRAMID_BUY = 200_000_000
-MAX_MINT_STAKE = 2 * SOL
-PYRAMID_VALUE_RATIO = 0.90
+PYRAMID_BUY = 50_000_000
+MAX_MINT_STAKE = 200_000_000
+PYRAMID_VALUE_RATIO = 1.02
+PYRAMID_PRICE_RATIO = 1.05
 BUY_SLIPPAGE_BPS = 1500
 SELL_SLIPPAGE_BPS = 10000
 CLOSE_FEE_BPS = 125
-STOP_VALUE_RATIO = 0.80
+STOP_VALUE_RATIO = 0.90
 TRAIL_ARM_RATIO = 1.05
-TRAIL_VALUE_RATIO = 0.70
-MAX_HOLD_SLOTS = 1500
+TRAIL_VALUE_RATIO = 0.85
+MAX_HOLD_SLOTS = 600
 PROBE_BUY = 12_000_000
 PROBE_MIN_RESERVE = 3 * SOL
 PROBE_TARGET_COINS = 25
@@ -105,6 +107,8 @@ class MomentumFlow:
         self.qualified_buys = set()
         self.round_trip_coins = set()
         self.probe_mint = None
+        self.peak_equity = 0
+        self.main_halted = False
 
     def apply_fills(self, state, batch):
         for fill in batch["fills"]:
@@ -237,6 +241,13 @@ class MomentumFlow:
         traded = self.update_tapes(state, batch)
         orders = []
         tx_fee = state.tx_fee_lamports()
+        equity = state.cash + sum(
+            max(0, close_value(holding, state.curves.get(mint), tx_fee))
+            for mint, holding in state.positions.items()
+        )
+        self.peak_equity = max(self.peak_equity, int(state.hello["capital"]["lamports"]), equity)
+        if equity <= (1 - MAIN_DRAWDOWN_BRAKE) * self.peak_equity:
+            self.main_halted = True
         cash = state.free_cash_lamports()
         exposure = sum(p.cost_lamports for p in state.positions.values())
         pending_buys = set()
@@ -255,6 +266,8 @@ class MomentumFlow:
 
         def buy(mint, requested, kind):
             nonlocal cash, exposure
+            if self.main_halted and kind != "probe":
+                return False
             if len(orders) >= order_cap or mint in pending_buys or mint in pending_sells:
                 return False
             if mint not in committed and len(committed) >= position_cap:
@@ -283,7 +296,7 @@ class MomentumFlow:
             value = close_value(holding, curve, tx_fee)
             tracking.peak_value = max(tracking.peak_value, value)
             cost = holding.cost_lamports
-            should_sell = (mint == self.probe_mint or value <= STOP_VALUE_RATIO * cost
+            should_sell = (self.main_halted or mint == self.probe_mint or value <= STOP_VALUE_RATIO * cost
                            or (tracking.peak_value >= TRAIL_ARM_RATIO * cost
                                and value <= TRAIL_VALUE_RATIO * tracking.peak_value)
                            or state.slot - tracking.entry_slot >= MAX_HOLD_SLOTS)
@@ -314,7 +327,7 @@ class MomentumFlow:
             tracking = self.positions[mint]
             holding = state.positions[mint]
             net = sum(sol if is_buy else -sol for _, sol, is_buy, _, _ in self.window(mint, state.slot))
-            if (not curve.complete and curve_price(curve) >= tracking.last_buy_price
+            if (not curve.complete and curve_price(curve) >= PYRAMID_PRICE_RATIO * tracking.last_buy_price
                     and net >= 0 and close_value(holding, curve, tx_fee) >= PYRAMID_VALUE_RATIO * holding.cost_lamports
                     and tracking.invested < MAX_MINT_STAKE):
                 buy(mint, min(PYRAMID_BUY, MAX_MINT_STAKE - tracking.invested), "add")
